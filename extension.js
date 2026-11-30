@@ -169,9 +169,9 @@ export default class SearchLightExt extends Extension {
     this._animationSpeed = this._settings.get_double('animation-speed');
 
     Main.overview.connectObject(
-      'overview-showing',
+      'showing',
       this._onOverviewShowing.bind(this),
-      'overview-hidden',
+      'hidden',
       this._onOverviewHidden.bind(this),
       this,
     );
@@ -185,8 +185,8 @@ export default class SearchLightExt extends Extension {
     global.display.connectObject(
       'window-created',
       (display, win) => {
-        if (this._visible) {
-          this.mainContainer.opacity = 0;
+        if (this._entry) {
+          this._hideAsync();
         }
       },
       this,
@@ -197,10 +197,6 @@ export default class SearchLightExt extends Extension {
     }, 500);
 
     Main.overview.searchLight = this;
-
-    let appInfo = Gio.DesktopAppInfo.new_from_filename(
-      `${this.path}/apps/org.gnome.Calculator.desktop`,
-    );
 
     let _providers = [];
 
@@ -221,6 +217,18 @@ export default class SearchLightExt extends Extension {
   }
 
   disable() {
+    // give the search entry/results back to the overview if we are open
+    this._remove_events();
+    this._release_ui();
+    this._visible = false;
+
+    Main.overview.disconnectObject(this);
+    Shell.AppSystem.get_default().disconnectObject(this);
+    global.display.disconnectObject(this);
+    if (Main.overview.searchLight === this) {
+      delete Main.overview.searchLight;
+    }
+
     this._hiTimer?.shutdown();
     this._loTimer?.shutdown();
     this._hiTimer = null;
@@ -240,7 +248,9 @@ export default class SearchLightExt extends Extension {
     this._settingsKeys.disconnectSettings();
     this._settings = null;
 
-    this._desktopSettings.disconnectObject();
+    // must pass the same tracker given to connectObject(), otherwise the
+    // picture-uri handler survives disable() and fires on a null object
+    this._desktopSettings.disconnectObject(this);
     this._desktopSettings = null;
 
     if (this.accel) {
@@ -265,7 +275,10 @@ export default class SearchLightExt extends Extension {
     }
 
     Main.layoutManager.removeChrome(this.mainContainer);
+    this.mainContainer.destroy();
     this.mainContainer = null;
+    this.container = null;
+    this.windowEffect = null;
   }
 
   _createIndicator() {
@@ -324,6 +337,7 @@ export default class SearchLightExt extends Extension {
   }
 
   _updateBlurredBackground() {
+    if (!this._desktopSettings) return;
     this.desktop_background = this._desktopSettings.get_string('picture-uri');
     
     let uuid = GLib.get_user_name();
@@ -457,6 +471,7 @@ export default class SearchLightExt extends Extension {
 
     this.mainContainer.show();
     this.container.show();
+    this.container.reactive = true;
     this._add_events();
 
     // fixes the background size relative to text - after adjusting font size
@@ -492,8 +507,16 @@ export default class SearchLightExt extends Extension {
       return;
     }
 
-    this._release_ui();
+    // stop intercepting pointer events right away: while the fade-out
+    // animation runs the actor is still mapped, and Clutter hit-tests
+    // ignore opacity, so it would keep swallowing clicks in its rectangle
+    this.container.reactive = false;
+
+    // disconnect key-focus handlers first: moving the focused entry out in
+    // _release_ui() emits notify::key-focus, whose handler calls hide()
+    // again and recurses until gnome-shell aborts
     this._remove_events();
+    this._release_ui();
 
     if (this._useAnimations) {
       this.mainContainer.ease({
@@ -517,6 +540,21 @@ export default class SearchLightExt extends Extension {
       global.compositor.enable_unredirect();
     }
     // this._hidePopups();
+  }
+
+  // Defer a real teardown to the next idle. Activation calls us from inside a
+  // result's activate()/clicked emission; hiding synchronously would destroy
+  // that result actor while it is still on the stack.
+  _hideAsync() {
+    if (!this._entry) return;
+
+    // stop eating pointer events right away; the full teardown waits a tick
+    this.container.reactive = false;
+
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+      if (this._entry) this.hide();
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   _isDraggingIcon() {
@@ -683,16 +721,19 @@ export default class SearchLightExt extends Extension {
       Main.overview._toggle = Main.overview.toggle;
     }
     Main.overview.toggle = () => {
-      if (this._search && this._search.visible) {
-        this._search._text.get_parent().grab_key_focus();
-      }
+      // SearchResult.activate() and launchSearch() call this to dismiss the
+      // popup once the result has been launched. Do a real teardown, but
+      // defer it: hiding synchronously would destroy the result actor while
+      // its activate()/clicked emission is still on the stack.
+      this._hideAsync();
     };
     if (!Main.overview._hide) {
       Main.overview._hide = Main.overview.hide;
     }
     Main.overview.hide = () => {
-      this.mainContainer.opacity = 0;
-      Main.overview._hide();
+      const hideOverview = Main.overview._hide;
+      this._hideAsync();
+      if (hideOverview) hideOverview();
     };
 
     this._queryDisplay();
@@ -715,8 +756,12 @@ export default class SearchLightExt extends Extension {
     }
     this._searchResults.activateDefault = () => {
       // hide window immediately when activated
+      const hadDefault = this._searchResults._defaultResult != null;
       this.mainContainer.opacity = 0;
       this._searchResults._activateDefault();
+      // activation normally goes through the hijacked
+      // Main.overview.toggle(); fall back if it did not
+      if (hadDefault) this._hideAsync();
     };
 
     if (this._entry.get_parent()) {
@@ -921,13 +966,17 @@ export default class SearchLightExt extends Extension {
     }
   }
 
+  // Signals that only live while the popup is shown. They use their own
+  // tracker object so hide() does not also drop the long-lived signals that
+  // enable() connects to Main.overview, AppSystem and global.display.
   _add_events() {
+    if (!this._uiEvents) this._uiEvents = {};
     global.stage.connectObject(
       'notify::key-focus',
       this._onKeyFocusChanged.bind(this),
       'key-press-event',
       this._onKeyPressed.bind(this),
-      this,
+      this._uiEvents,
     );
 
     global.display.connectObject(
@@ -935,15 +984,15 @@ export default class SearchLightExt extends Extension {
       this._onFocusWindow.bind(this),
       'in-fullscreen-changed',
       this._onFullScreen.bind(this),
-      this,
+      this._uiEvents,
     );
   }
 
   _remove_events() {
-    global.display.disconnectObject(this);
-    global.stage.disconnectObject(this);
-    Main.overview.disconnectObject(this);
-    Shell.AppSystem.get_default().disconnectObject(this);
+    if (!this._uiEvents) return;
+    global.display.disconnectObject(this._uiEvents);
+    global.stage.disconnectObject(this._uiEvents);
+    this._uiEvents = null;
   }
 
   _onOverviewShowing() {
@@ -956,8 +1005,8 @@ export default class SearchLightExt extends Extension {
 
   _onAppStateChanged(st) {
     this._lastAppState = st;
-    if (this._visible) {
-      this.mainContainer.opacity = 0;
+    if (this._entry) {
+      this._hideAsync();
     }
   }
 
@@ -1019,6 +1068,8 @@ export default class SearchLightExt extends Extension {
         focus.activate = () => {
           this.mainContainer.opacity = 0;
           focus._activate();
+          // ensure the chrome actor is actually hidden, not just transparent
+          this._hideAsync();
         };
       }
     }
