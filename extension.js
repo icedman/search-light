@@ -185,8 +185,8 @@ export default class SearchLightExt extends Extension {
     global.display.connectObject(
       'window-created',
       (display, win) => {
-        if (this._visible) {
-          this.mainContainer.opacity = 0;
+        if (this._entry) {
+          this._hideAsync();
         }
       },
       this,
@@ -471,6 +471,7 @@ export default class SearchLightExt extends Extension {
 
     this.mainContainer.show();
     this.container.show();
+    this.container.reactive = true;
     this._add_events();
 
     // fixes the background size relative to text - after adjusting font size
@@ -506,6 +507,11 @@ export default class SearchLightExt extends Extension {
       return;
     }
 
+    // stop intercepting pointer events right away: while the fade-out
+    // animation runs the actor is still mapped, and Clutter hit-tests
+    // ignore opacity, so it would keep swallowing clicks in its rectangle
+    this.container.reactive = false;
+
     // disconnect key-focus handlers first: moving the focused entry out in
     // _release_ui() emits notify::key-focus, whose handler calls hide()
     // again and recurses until gnome-shell aborts
@@ -534,6 +540,21 @@ export default class SearchLightExt extends Extension {
       global.compositor.enable_unredirect();
     }
     // this._hidePopups();
+  }
+
+  // Defer a real teardown to the next idle. Activation calls us from inside a
+  // result's activate()/clicked emission; hiding synchronously would destroy
+  // that result actor while it is still on the stack.
+  _hideAsync() {
+    if (!this._entry) return;
+
+    // stop eating pointer events right away; the full teardown waits a tick
+    this.container.reactive = false;
+
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+      if (this._entry) this.hide();
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   _isDraggingIcon() {
@@ -700,16 +721,19 @@ export default class SearchLightExt extends Extension {
       Main.overview._toggle = Main.overview.toggle;
     }
     Main.overview.toggle = () => {
-      if (this._search && this._search.visible) {
-        this._search._text.get_parent().grab_key_focus();
-      }
+      // SearchResult.activate() and launchSearch() call this to dismiss the
+      // popup once the result has been launched. Do a real teardown, but
+      // defer it: hiding synchronously would destroy the result actor while
+      // its activate()/clicked emission is still on the stack.
+      this._hideAsync();
     };
     if (!Main.overview._hide) {
       Main.overview._hide = Main.overview.hide;
     }
     Main.overview.hide = () => {
-      this.mainContainer.opacity = 0;
-      Main.overview._hide();
+      const hideOverview = Main.overview._hide;
+      this._hideAsync();
+      if (hideOverview) hideOverview();
     };
 
     this._queryDisplay();
@@ -732,8 +756,12 @@ export default class SearchLightExt extends Extension {
     }
     this._searchResults.activateDefault = () => {
       // hide window immediately when activated
+      const hadDefault = this._searchResults._defaultResult != null;
       this.mainContainer.opacity = 0;
       this._searchResults._activateDefault();
+      // activation normally goes through the hijacked
+      // Main.overview.toggle(); fall back if it did not
+      if (hadDefault) this._hideAsync();
     };
 
     if (this._entry.get_parent()) {
@@ -977,8 +1005,8 @@ export default class SearchLightExt extends Extension {
 
   _onAppStateChanged(st) {
     this._lastAppState = st;
-    if (this._visible) {
-      this.mainContainer.opacity = 0;
+    if (this._entry) {
+      this._hideAsync();
     }
   }
 
@@ -1040,6 +1068,8 @@ export default class SearchLightExt extends Extension {
         focus.activate = () => {
           this.mainContainer.opacity = 0;
           focus._activate();
+          // ensure the chrome actor is actually hidden, not just transparent
+          this._hideAsync();
         };
       }
     }
