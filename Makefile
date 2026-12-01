@@ -71,6 +71,9 @@ test-shell-g44: g44
 		dbus-run-session -- gnome-shell --devkit --wayland
 	rm /run/user/1000/gnome-shell-disable-extensions
 
+test-effects:
+	gjs -m tests/test_shader_source.js
+
 test-prefs:
 	gnome-extensions prefs search-light@icedman.github.com
 

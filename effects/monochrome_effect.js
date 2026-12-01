@@ -8,6 +8,8 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Clutter from 'gi://Clutter';
 
+import { setShaderSource } from './shader_source.js';
+
 const getMonochromeShaderSource = (extensionDir) => {
   const SHADER_PATH = GLib.build_filenamev([
     extensionDir,
@@ -57,7 +59,7 @@ export const MonochromeEffect = GObject.registerClass(
     preload(path) {
       // set shader source
       this._source = getMonochromeShaderSource(path);
-      if (this._source) this.set_shader_source(this._source);
+      setShaderSource(this, this._source);
 
       this.update_enabled();
     }
