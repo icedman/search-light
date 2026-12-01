@@ -57,7 +57,8 @@ export const MonochromeEffect = GObject.registerClass(
     preload(path) {
       // set shader source
       this._source = getMonochromeShaderSource(path);
-      if (this._source) this.set_shader_source(this._source);
+      if (this._source && this.set_shader_source)
+        this.set_shader_source(this._source); // removed in GNOME 51: fall back to pass-through
 
       this.update_enabled();
     }
