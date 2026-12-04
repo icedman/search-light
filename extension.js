@@ -452,6 +452,7 @@ export default class SearchLightExt extends Extension {
 
   show() {
     if (Main.overview.visible) return;
+    this._hiding = false;
 
     if (this._animSeq) {
       this._hiTimer.cancel(this._animSeq);
@@ -513,6 +514,7 @@ export default class SearchLightExt extends Extension {
     this._release_ui();
 
     if (this._useAnimations) {
+    this._hiding = true;
       this.mainContainer.ease({
         opacity: 0,
         scale_x: 0.9,
@@ -521,7 +523,14 @@ export default class SearchLightExt extends Extension {
         translation_y: (this.height * 0.1) / 2,
         duration: this._animationSpeed,
         mode: Clutter.AnimationMode.EASE_OUT,
-        onComplete: () => {
+        // onStopped, not onComplete: launching an app fires
+        // app-state-changed/window-created, whose handlers set opacity
+        // directly and interrupt this ease; onComplete would then never
+        // run and _visible would stay true, so the shortcut stops working
+        onStopped: () => {
+          // reopened while this ease was running: show() owns it now
+          if (!this._hiding) return;
+          this._hiding = false;
           this._visible = false;
           this.mainContainer.hide();
           global.compositor.enable_unredirect();
